@@ -2,7 +2,7 @@
 """ScrollShot — screenshot a whole scrolling page, not just what's visible.
 
 Flow:
-  1. Click "+".
+  1. Click "New screenshot" (or press the shortcut, or click the tray icon).
   2. Cursor becomes a cross: click the screen you want (click on the page
      content itself — that's where scrolling will happen).
   3. Flash = first shot taken. If the page scrolls, cursor becomes an arrow.
@@ -10,6 +10,8 @@ Flow:
      Double-click    -> stitch everything so far and save.
      Reaching bottom -> saves automatically.
      Esc / right-click -> cancel.
+  5. The image is saved, copied to the clipboard and opened in the editor
+     (viewer.py) ready to mark up.
 """
 import os
 import subprocess
@@ -17,11 +19,11 @@ import sys
 import time
 from datetime import datetime
 import tkinter as tk
-from tkinter import filedialog
+from tkinter import filedialog, ttk
 
 import mss
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageTk
 from pynput.mouse import Controller as MouseController
 
 from stitcher import change_bounds, similar, stitch
@@ -47,6 +49,8 @@ import threading
 
 from clipboard import copy_image
 from hotkey import GlobalHotkey, describe
+import ui
+from viewer import DEFAULT_EDITOR, Viewer, editor_settings, list_pngs
 
 APP_NAME = "ScrollShot"
 DOUBLE_CLICK_MS = 300
@@ -58,13 +62,46 @@ DEFAULT_DIR = os.path.join(os.path.expanduser("~"), "Pictures", "ScrollShot")
 DEFAULT_HOTKEY = {"enabled": True, "mods": ["ctrl", "alt"], "vk": 0x43,
                   "key": "C", "double": True}          # Ctrl+Alt+C, C
 DEFAULTS = {"folder": DEFAULT_DIR, "copy_to_clipboard": True, "scroll_step": 5,
-            "hotkey": DEFAULT_HOTKEY}
+            "hotkey": DEFAULT_HOTKEY, "open_editor": True,
+            "editor": DEFAULT_EDITOR}
 DOUBLE_PRESS_S = 0.6     # second press must come within this time
 
 
 def _base_dir():
     """Folder holding bundled files (icon) — works for script and .exe."""
     return getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+
+
+def _load_top(path, rows=1200):
+    """The top `rows` rows of a PNG without decoding the rest (screenshots
+    can be 30,000 px tall). Returns (image, full size)."""
+    img = Image.open(path)
+    size = img.size
+    w, h = size
+    if h > rows and img.format == "PNG" and not img.info.get("interlace"):
+        try:
+            img._size = (w, rows)
+            img.tile = [t._replace(extents=(0, 0, w, rows))
+                        if hasattr(t, "_replace") else (t[0], (0, 0, w, rows),
+                                                        t[2], t[3])
+                        for t in img.tile]
+            img.load()
+            return img, size
+        except Exception:
+            img = Image.open(path)
+    img.load()
+    return img, size
+
+
+def _thumbnail(img, tw, th):
+    """A tw x th thumbnail cropped from the top of the image."""
+    w, h = img.size
+    ch = min(h, max(1, round(w * th / tw)))
+    top = img.crop((0, 0, w, ch)).convert("RGB")
+    top = top.resize((tw, max(1, round(ch * tw / w))), Image.LANCZOS)
+    out = Image.new("RGB", (tw, th), "#f1f2f4")
+    out.paste(top, (0, 0))
+    return out
 
 
 def _settings_path():
@@ -87,6 +124,8 @@ def load_settings():
     hk = s.get("hotkey")
     s["hotkey"] = dict(DEFAULT_HOTKEY, **hk) if isinstance(hk, dict) \
         else dict(DEFAULT_HOTKEY)
+    s["open_editor"] = bool(s.get("open_editor", True))
+    editor_settings(s)
     return s
 
 
@@ -160,13 +199,18 @@ class ScrollShot:
         self.root = tk.Tk()
         self.root.title("ScrollShot")
         self.root.resizable(False, False)
-        self.root.attributes("-topmost", True)
+        ui.init(self.root)
 
         self.sct = getattr(mss, "MSS", mss.mss)()
         self.mouse = MouseController()
         self.settings = load_settings()
-        self.status = tk.StringVar(value="Click + to take a screenshot")
+        self.status = tk.StringVar(value="Ready")
         self.last_file = None
+        self.last_copied = False
+        self.has_tray = False
+        self.viewer_was_visible = False
+        self.viewer = Viewer(self.root, self.settings,
+                             on_settings=lambda: save_settings(self.settings))
 
         self.overlays = []      # windows currently on screen
         self.monitor = None
@@ -189,42 +233,171 @@ class ScrollShot:
     # ------------------------------------------------------------- main UI
     def _build_main(self):
         r = self.root
-        frm = tk.Frame(r, padx=16, pady=14)
-        frm.pack()
+        S = ui.S
+        r.configure(bg=ui.WHITE)
+        ui.set_app_icon(r)
+        frm = tk.Frame(r, bg=ui.WHITE, padx=S(20), pady=S(18))
+        frm.pack(fill="both", expand=True)
+        self.card_w = S(340)
+        self.new_btn = ui.Button(frm, "New screenshot", self.start,
+                                 style="accent", icon="plus_big",
+                                 width=self.card_w, height=S(46),
+                                 font_name="big")
+        self.new_btn.pack(fill="x")
+        self.hint_l = tk.Label(frm, textvariable=self.hint, font="ss.small",
+                               bg=ui.WHITE, fg=ui.TEXT2)
+        tk.Label(frm, text="Last screenshot", font="ss.bold", bg=ui.WHITE,
+                 fg=ui.TEXT).pack(anchor="w", pady=(S(18), S(8)))
+        self.hint_anchor = self.new_btn
+        self.card = tk.Canvas(frm, width=self.card_w, height=S(88),
+                              bg=ui.WHITE, highlightthickness=0, bd=0)
+        self.card.pack(fill="x")
+        self.card.bind("<Enter>", lambda e: self._draw_card(hover=True))
+        self.card.bind("<Leave>", lambda e: self._draw_card(hover=False))
+        self.card.bind("<ButtonRelease-1>", lambda e: self.open_last())
+        self.card_info = None          # (path, size, thumb PhotoImage, note)
+        row = tk.Frame(frm, bg=ui.WHITE)
+        row.pack(fill="x", pady=(S(14), 0))
+        ui.Button(row, "Settings", self.open_settings, icon="gear",
+                  padx=S(6)).pack(side="left")
+        ui.Button(row, "Open folder",
+                  lambda: self.reveal(self.settings["folder"]), icon="folder",
+                  padx=S(6)).pack(side="right")
+        self.status_l = tk.Label(frm, textvariable=self.status, font="ss.small",
+                                 bg=ui.WHITE, fg=ui.TEXT2, anchor="w",
+                                 justify="left", wraplength=self.card_w)
+        self.status_l.pack(fill="x", pady=(S(6), 0))
+        self._draw_card()
 
-        tk.Button(frm, text="+", font=(FONT, 34, "bold"), width=3,
-                  command=self.start).grid(row=0, column=0, rowspan=2,
-                                           padx=(0, 14))
-        tk.Label(frm, text="ScrollShot", font=(FONT, 15, "bold")).grid(
-            row=0, column=1, sticky="w")
-        tk.Button(frm, text="⚙ Settings", command=self.open_settings).grid(
-            row=1, column=1, sticky="w")
+    def set_status(self, text, error=False):
+        self.status.set(text)
+        self.status_l.configure(fg=ui.ERROR if error else ui.TEXT2)
 
-        tk.Label(frm, textvariable=self.hint, fg="#666").grid(
-            row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
-        tk.Label(frm, textvariable=self.status, fg="#0a5", wraplength=320,
-                 justify="left").grid(row=2, column=0, columnspan=2,
-                                      sticky="w", pady=(10, 0))
-        bar = tk.Frame(frm)
-        bar.grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
-        self.open_btn = tk.Button(bar, text="Open last", state="disabled",
-                                  command=lambda: self.reveal(self.last_file))
-        self.open_btn.pack(side="left")
-        tk.Button(bar, text="Open folder",
-                  command=lambda: self.reveal(self.settings["folder"])).pack(
-            side="left", padx=6)
+    def _show_hint(self, text):
+        self.hint.set(text)
+        if text:
+            self.hint_l.pack(after=self.hint_anchor, anchor="center",
+                             pady=(ui.S(7), 0))
+        else:
+            self.hint_l.pack_forget()
 
+    # ---- "Last screenshot" card
+    def refresh_card(self, path=None, img=None, note=None):
+        """Show the newest PNG in the save folder (or `path`, with its image
+        already in memory as `img`)."""
+        if path is None:
+            files = list_pngs(self.settings["folder"])
+            path = files[0] if files else None
+        if path is None:
+            self.card_info = None
+            self._draw_card()
+            return
+        try:
+            if img is not None:
+                size, top = img.size, img
+            else:
+                top, size = _load_top(path)
+            thumb = ImageTk.PhotoImage(_thumbnail(top, ui.S(96), ui.S(64)),
+                                       master=self.root)
+        except Exception:
+            size, thumb = None, None
+        if note is None:
+            if path == self.last_file and self.last_copied:
+                note = "copied"
+            else:
+                try:
+                    note = datetime.fromtimestamp(os.path.getmtime(path)) \
+                        .strftime("%d %b, %H:%M").lstrip("0")
+                except OSError:
+                    note = ""
+        self.card_info = (path, size, thumb, note)
+        self._draw_card()
+
+    def _draw_card(self, hover=False):
+        c, S = self.card, ui.S
+        c.delete("all")
+        w, h = max(c.winfo_width(), self.card_w), S(88)
+        if self.card_info is None:
+            c.configure(cursor="arrow")
+            c.create_image(0, 0, anchor="nw", image=ui.rounded(
+                w, h, S(8), "#fbfbfc", "#c3c7cd", max(1, S(1)), ui.WHITE,
+                dash=True))
+            c.create_text(w // 2, h // 2, width=w - S(40), justify="center",
+                          font="ss.small", fill=ui.TEXT2,
+                          text="Nothing yet. Click New screenshot, then click "
+                               "the page you want to capture.")
+            return
+        c.configure(cursor="hand2")
+        path, size, thumb, note = self.card_info
+        c.create_image(0, 0, anchor="nw", image=ui.rounded(
+            w, h, S(8), "#f5f8fd" if hover else ui.WHITE,
+            "#b9cbe8" if hover else ui.BORDER, max(1, S(1)), ui.WHITE))
+        x = S(12)
+        if thumb is not None:
+            ty = (h - thumb.height()) // 2
+            c.create_image(x, ty, anchor="nw", image=thumb)
+            c.create_rectangle(x, ty, x + thumb.width() - 1,
+                               ty + thumb.height() - 1, outline=ui.BORDER)
+            x += thumb.width() + S(12)
+        name = os.path.basename(path)
+        f = ui.font("bold")
+        room = w - x - S(12)
+        if f.measure(name) > room:
+            head, tail = name[:-3], name[-3:]
+            while len(head) > 4 and f.measure(head + "…" + tail) > room:
+                head = head[:-1]
+            name = head + "…" + tail
+        c.create_text(x, S(16), anchor="nw", text=name, font=f, fill=ui.TEXT)
+        meta = f"{size[0]} × {size[1]}" if size else ""
+        if note:
+            meta += f"  ·  {note}" if meta else note
+        c.create_text(x, S(38), anchor="nw", text=meta, font="ss.small",
+                      fill=ui.TEXT2)
+        c.create_text(x, S(57), anchor="nw", text="Open to view and mark up",
+                      font="ss.small", fill=ui.ACCENT)
+
+    def open_last(self):
+        if self.card_info is None:
+            return
+        path = self.card_info[0]
+        if not os.path.exists(path):
+            self.refresh_card()
+            return
+        self.viewer.open_path(path)
+
+    def open_viewer(self):
+        """Tray: open the newest screenshot."""
+        files = list_pngs(self.settings["folder"])
+        if not files:
+            self.show_window()
+            self.set_status("No screenshots yet.")
+            return
+        self.viewer.open_path(files[0])
+
+    # ---- settings window
     def open_settings(self):
-        win = tk.Toplevel(self.root)
+        S = ui.S
+        if getattr(self, "settings_win", None) is not None and \
+                self.settings_win.winfo_exists():
+            self.settings_win.deiconify()
+            self.settings_win.lift()
+            self.settings_win.focus_force()
+            return
+        win = self.settings_win = tk.Toplevel(self.root)
+        win.withdraw()
         win.title("ScrollShot settings")
+        ui.set_app_icon(win)
+        win.configure(bg=ui.WHITE)
         win.resizable(False, False)
-        win.attributes("-topmost", True)
-        win.transient(self.root)
-        f = tk.Frame(win, padx=16, pady=14)
-        f.pack()
+        if self.root.state() == "normal":
+            win.transient(self.root)
+        f = ttk.Frame(win, padding=(S(20), S(18), S(20), S(18)))
+        f.pack(fill="both", expand=True)
+        f.columnconfigure(0, weight=1)
 
         folder = tk.StringVar(value=self.settings["folder"])
         copy = tk.BooleanVar(value=self.settings["copy_to_clipboard"])
+        editor = tk.BooleanVar(value=self.settings["open_editor"])
         step = tk.IntVar(value=self.settings["scroll_step"])
         auto = tk.BooleanVar(value=autostart_enabled())
         hk = dict(self.settings["hotkey"])
@@ -240,41 +413,56 @@ class ScrollShot:
             hk_text.set(describe(hk))
         refresh_hk_text()
 
-        tk.Label(f, text="Save screenshots to").grid(row=0, column=0,
-                                                     columnspan=2, sticky="w")
-        tk.Entry(f, textvariable=folder, width=42).grid(row=1, column=0,
-                                                        sticky="we")
+        ttk.Label(f, text="Settings", font="ss.title").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, S(14)))
+        ttk.Label(f, text="Save screenshots to").grid(row=1, column=0,
+                                                      columnspan=2, sticky="w")
+        ttk.Entry(f, textvariable=folder, width=44).grid(
+            row=2, column=0, sticky="we", pady=(S(4), 0), ipady=S(2))
 
         def browse():
             d = filedialog.askdirectory(parent=win, initialdir=folder.get())
             if d:
                 folder.set(d)
-        tk.Button(f, text="Browse…", command=browse).grid(row=1, column=1,
-                                                          padx=(6, 0))
+        ttk.Button(f, text="Browse…", command=browse).grid(
+            row=2, column=1, padx=(S(8), 0), pady=(S(4), 0))
 
-        tk.Checkbutton(f, text="Copy to clipboard after saving",
-                       variable=copy).grid(row=2, column=0, columnspan=2,
-                                           sticky="w", pady=(12, 0))
-
+        opts = ttk.Frame(f)
+        opts.grid(row=3, column=0, columnspan=2, sticky="w", pady=(S(14), 0))
+        ttk.Checkbutton(opts, text="Copy to clipboard after saving",
+                        variable=copy).pack(anchor="w")
+        ttk.Checkbutton(opts, text="Open the editor after each capture",
+                        variable=editor).pack(anchor="w", pady=(S(6), 0))
         if IS_WIN:
-            tk.Checkbutton(f, text="Start with Windows (runs in the tray)",
-                           variable=auto).grid(row=5, column=0, columnspan=2,
-                                               sticky="w", pady=(8, 0))
+            ttk.Checkbutton(opts, text="Start with Windows (runs in the tray)",
+                            variable=auto).pack(anchor="w", pady=(S(6), 0))
+        row = ttk.Frame(opts)
+        row.pack(anchor="w", pady=(S(10), 0))
+        ttk.Label(row, text="Scroll per click (mouse-wheel notches)").pack(
+            side="left")
+        ttk.Spinbox(row, from_=1, to=30, width=4, textvariable=step).pack(
+            side="left", padx=S(8))
 
-        sc = tk.LabelFrame(f, text="Keyboard shortcut (works from any app)",
-                           padx=8, pady=6)
-        sc.grid(row=4, column=0, columnspan=2, sticky="we", pady=(12, 0))
-        tk.Checkbutton(sc, text="Enabled", variable=hk_on).grid(
-            row=0, column=0, sticky="w")
-        rec_btn = tk.Button(sc, textvariable=hk_text, width=22)
-        rec_btn.grid(row=0, column=1, padx=8)
-        tk.Checkbutton(sc, text="Press the last key twice", variable=hk_double,
-                       command=refresh_hk_text).grid(row=1, column=0,
-                                                     columnspan=2, sticky="w")
+        ui.hline(f).grid(row=4, column=0, columnspan=2, sticky="we",
+                         pady=S(16))
+        sc = ttk.Frame(f)
+        sc.grid(row=5, column=0, columnspan=2, sticky="we")
+        ttk.Label(sc, text="Keyboard shortcut", font="ss.bold").grid(
+            row=0, column=0, columnspan=2, sticky="w")
+        ttk.Label(sc, text="Works from any app, even when ScrollShot is in "
+                  "the tray.", style="Secondary.TLabel").grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(S(2), S(8)))
+        ttk.Checkbutton(sc, text="Enabled", variable=hk_on).grid(
+            row=2, column=0, sticky="w")
+        rec_btn = ttk.Button(sc, textvariable=hk_text, width=24)
+        rec_btn.grid(row=2, column=1, sticky="w", padx=(S(12), 0))
+        ttk.Checkbutton(sc, text="Press the last key twice", variable=hk_double,
+                        command=refresh_hk_text).grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(S(6), 0))
         hk_msg = tk.StringVar(value="Click the shortcut button, then press the keys.")
-        tk.Label(sc, textvariable=hk_msg, fg="#666", font=(FONT, 9),
-                 wraplength=330, justify="left").grid(row=2, column=0,
-                                                      columnspan=2, sticky="w")
+        ttk.Label(sc, textvariable=hk_msg, style="Secondary.TLabel",
+                  wraplength=S(360), justify="left").grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=(S(6), 0))
 
         MOD_KEYS = {"Control_L": "ctrl", "Control_R": "ctrl", "Alt_L": "alt",
                     "Alt_R": "alt", "Shift_L": "shift", "Shift_R": "shift",
@@ -322,13 +510,6 @@ class ScrollShot:
         win.bind("<KeyPress>", key_down, add="+")
         win.bind("<KeyRelease>", key_up, add="+")
 
-        row = tk.Frame(f)
-        row.grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
-        tk.Label(row, text="Scroll per click (mouse-wheel notches)").pack(
-            side="left")
-        tk.Spinbox(row, from_=1, to=30, width=4, textvariable=step).pack(
-            side="left", padx=6)
-
         def save():
             try:
                 s = max(1, min(30, int(step.get())))
@@ -338,18 +519,22 @@ class ScrollShot:
             hk["double"] = bool(hk_double.get())
             self.settings.update(folder=folder.get().strip() or DEFAULT_DIR,
                                  copy_to_clipboard=bool(copy.get()),
+                                 open_editor=bool(editor.get()),
                                  scroll_step=s, hotkey=dict(hk))
             save_settings(self.settings)
-            msg = "Settings saved"
+            msg, err_shown = "Settings saved", False
             err = self.apply_hotkey()
             if err:
                 msg += f". Shortcut not active: {err}"
+                err_shown = True
             if IS_WIN and auto.get() != autostart_enabled():
                 try:
                     set_autostart(auto.get())
                 except OSError as e:
                     msg = f"Settings saved, but couldn't change startup: {e}"
-            self.status.set(msg)
+                    err_shown = True
+            self.set_status(msg, error=err_shown)
+            self.refresh_card()
             closing["saved"] = True
             win.destroy()
 
@@ -361,14 +546,28 @@ class ScrollShot:
                 self.apply_hotkey()
         win.bind("<Destroy>", on_destroy, add="+")
 
-        btns = tk.Frame(f)
-        btns.grid(row=6, column=0, columnspan=2, sticky="e", pady=(14, 0))
-        tk.Button(btns, text="Cancel", command=win.destroy).pack(side="right")
-        tk.Button(btns, text="Save", command=save, default="active").pack(
-            side="right", padx=6)
+        ui.hline(f).grid(row=6, column=0, columnspan=2, sticky="we",
+                         pady=(S(16), S(14)))
+        btns = ttk.Frame(f)
+        btns.grid(row=7, column=0, columnspan=2, sticky="e")
+        ui.Button(btns, "Cancel", win.destroy, style="outline",
+                  padx=S(16)).pack(side="right")
+        ui.Button(btns, "Save", save, style="accent", padx=S(20)).pack(
+            side="right", padx=(0, S(8)))
         win.bind("<Return>", lambda e: None if recording["on"] else save())
         win.bind("<Escape>",
                  lambda e: None if recording["on"] else win.destroy())
+        win.update_idletasks()
+        if self.root.state() == "normal":
+            x = self.root.winfo_rootx() + S(30)
+            y = self.root.winfo_rooty() + S(10)
+        else:
+            x = (win.winfo_screenwidth() - win.winfo_reqwidth()) // 2
+            y = (win.winfo_screenheight() - win.winfo_reqheight()) // 3
+        win.geometry(f"+{max(0, x)}+{max(0, y)}")
+        win.deiconify()
+        win.lift()
+        win.focus_force()
 
     @staticmethod
     def reveal(path):
@@ -533,7 +732,11 @@ class ScrollShot:
 
     # ------------------------------------------------------------- flow
     def start(self):
+        if self.overlays or self.frames or self.busy:
+            return                       # a capture is already running
         self.frames = []
+        # Keep the editor out of the screenshot (and off the page).
+        self.viewer_was_visible = self.viewer.hide_for_capture()
         self.root.withdraw()
         self.root.update()
         time.sleep(0.2)
@@ -709,9 +912,6 @@ class ScrollShot:
         self.finish_requested = False
         self.busy = False
         self._clear_overlays()
-        self.root.deiconify()
-        self.status.set("Stitching…")
-        self.root.update()
         try:
             hint = None
             if self.point and self.frames:
@@ -720,27 +920,47 @@ class ScrollShot:
                 sy = self.frames[0].shape[0] / m["height"]
                 hint = (int((self.point[0] - m["left"]) * sx),
                         int((self.point[1] - m["top"]) * sy))
+            self._parts = len(self.frames)
             img = Image.fromarray(stitch(self.frames, hint))
             folder = self.settings["folder"]
             os.makedirs(folder, exist_ok=True)
             name = datetime.now().strftime("ScrollShot_%Y-%m-%d_%H-%M-%S.png")
             path = os.path.join(folder, name)
             img.save(path)
-            self.last_file = path
-            self.open_btn.config(state="normal")
-            parts = len(self.frames)
-            msg = (f"Saved {name}  ({img.width}×{img.height}, "
-                   f"{parts} part{'s' if parts > 1 else ''})")
-            if self.settings["copy_to_clipboard"]:
-                try:
-                    copy_image(path, img)
-                    msg += " · copied to clipboard"
-                except Exception as e:
-                    msg += f" · couldn't copy to clipboard ({e})"
-            self.status.set(f"{reason}. {msg}" if reason else msg)
         except Exception as e:
-            self.status.set(f"Couldn't save: {e}")
+            # Nothing to open in the editor: show the error in the main window.
+            self.frames = []
+            self.show_window()
+            self.set_status(f"Couldn't save: {e}", error=True)
+            self.viewer.restore(self.viewer_was_visible)
+            return
         self.frames = []
+        self.last_file = path
+        self.last_copied = False
+        parts = self._parts
+        msg = (f"Saved {name}  ({img.width}×{img.height}, "
+               f"{parts} part{'s' if parts > 1 else ''})")
+        if self.settings["open_editor"]:
+            # First paint right away; the clipboard copy follows.
+            self.viewer.open_capture(path, img, self.monitor)
+            self.root.update()
+        else:
+            self.viewer.restore(self.viewer_was_visible)
+        error = False
+        if self.settings["copy_to_clipboard"]:
+            try:
+                copy_image(path, img)
+                self.last_copied = True
+                msg += " · copied to clipboard"
+            except Exception as e:
+                msg += f" · couldn't copy to clipboard ({e})"
+                error = True
+        self.set_status(f"{reason}. {msg}" if reason else msg, error=error)
+        self.refresh_card(path, img, "copied" if self.last_copied else "just now")
+        if not self.has_tray:
+            self.show_window()        # no tray icon: the window is the way back
+            if self.settings["open_editor"]:
+                self.viewer._present()
 
     def cancel(self):
         if self.pending_click:
@@ -750,8 +970,10 @@ class ScrollShot:
         self.frames = []
         self.busy = False
         self.finish_requested = False
-        self.root.deiconify()
-        self.status.set("Cancelled")
+        self.set_status("Cancelled")
+        if not self.has_tray:
+            self.root.deiconify()
+        self.viewer.restore(self.viewer_was_visible)
 
     # ------------------------------------------------------------- tray
     def _start_tray(self):
@@ -759,7 +981,7 @@ class ScrollShot:
         are queued and handled on the Tk thread."""
         try:
             import pystray
-        except ImportError:
+        except Exception:            # missing, or no tray backend (Linux)
             return False
         icon_path = os.path.join(_base_dir(), "icon.png")
         image = (Image.open(icon_path) if os.path.exists(icon_path)
@@ -768,6 +990,7 @@ class ScrollShot:
         item = pystray.MenuItem
         menu = pystray.Menu(
             item("New screenshot", lambda: q.put(self.start), default=True),
+            item("Open viewer", lambda: q.put(self.open_viewer)),
             item("Show window", lambda: q.put(self.show_window)),
             item("Settings…", lambda: q.put(self.open_settings)),
             item("Open folder",
@@ -794,11 +1017,12 @@ class ScrollShot:
         hk = self.settings["hotkey"]
         self.hotkey.stop()
         if not hk.get("enabled"):
-            self.hint.set("")
+            self._show_hint("")
             return None
         err = self.hotkey.start(hk["mods"], hk["vk"])
-        self.hint.set(f"Shortcut: {describe(hk)}" if not err
-                      else f"Shortcut {describe(hk)} unavailable")
+        self._show_hint(f"or press {describe(hk)} from any app" if not err
+                        else f"Shortcut {describe(hk)} couldn't be set up: "
+                             f"another app may use it")
         return err
 
     def _hotkey_from_thread(self):
@@ -818,6 +1042,11 @@ class ScrollShot:
     def show_window(self):
         self.root.deiconify()
         self.root.lift()
+        self.root.focus_force()
+        if self.card_info is None or not os.path.exists(self.card_info[0]) \
+                or self.card_info[0] != (list_pngs(self.settings["folder"])
+                                         or [None])[0]:
+            self.refresh_card()
 
     def on_close(self):
         if self.tray:
@@ -826,6 +1055,13 @@ class ScrollShot:
             self.quit()
 
     def quit(self):
+        # Never lose marks: an unsaved, uncopied markup is saved as a copy.
+        try:
+            self.viewer._commit_text() if self.viewer.win else None
+            if self.viewer.dirty():
+                self.viewer._save_marked(quiet=True)
+        except Exception:
+            pass
         if self.tray:
             self.tray.stop()
         self.root.destroy()
@@ -846,13 +1082,16 @@ class ScrollShot:
         if server:
             self._listen_for_second_launch(server)
         self.tray = None
-        has_tray = self._start_tray()
+        has_tray = self.has_tray = self._start_tray()
         err = self.apply_hotkey()
         if err:
-            self.status.set(f"Shortcut not active: {err}")
+            self.set_status(f"Shortcut not active: {err}", error=True)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         if start_hidden and has_tray:
             self.root.withdraw()
+        self.refresh_card()
+        # Build the editor ahead of time so the first capture opens at once.
+        self.root.after(400, self.viewer.build)
         self._poll_tray()
         self.root.mainloop()
 
