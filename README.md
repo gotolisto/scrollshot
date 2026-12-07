@@ -20,11 +20,11 @@ To uninstall: **Settings → Apps → ScrollShot → Uninstall**, or use
 ## Using it
 
 ScrollShot lives in the **system tray** (near the clock; it may be under the **^**).
-Click the tray icon for a new screenshot, or right-click it for Settings, Open folder
-and Quit. Closing the window keeps it running in the tray.
+Click the tray icon for a new screenshot, or right-click it for Open viewer, Show window,
+Settings, Open folder and Quit. Closing the window keeps it running in the tray.
 
-1. Press **Ctrl+Alt+C, C** (hold Ctrl+Alt and tap C twice) from any app, or click **+**
-   or the tray icon. Every screen turns blue with a cross cursor.
+1. Press **Ctrl+Alt+C, C** (hold Ctrl+Alt and tap C twice) from any app, or click
+   **New screenshot** or the tray icon. Every screen turns blue with a cross cursor.
 2. Click on the part you want to capture: the page, or a panel like a sidebar.
    Scrolling happens at that spot.
 3. The screen flashes when the first shot is taken and the cursor turns into a
@@ -42,10 +42,39 @@ instead of being repeated down the image.
 
 Every screenshot is saved as a PNG **and copied to the clipboard**, ready to paste.
 
+### Marking it up
+
+After each capture the screenshot opens in ScrollShot's editor, ready to draw on, with
+the tool you used last already selected:
+
+- **Pen**: freehand. Hold **Shift** for a straight line.
+- **Highlighter**: see-through marker; text underneath stays readable.
+- **Eraser**: click or drag over a mark to remove it (or **Clear all marks**). The
+  screenshot itself is never changed.
+- **Shapes**: arrow, line, rectangle or oval. **Shift** makes squares, circles and
+  45° angles.
+- **Text**: click, type a short note, **Enter** to place it (**Esc** to drop it).
+- **Crop**: drag the part to keep, adjust the edges, then **Enter** or **Apply**.
+
+Pick the colour and thickness in the strip under the toolbar; each tool remembers its own.
+**Ctrl+Z** / **Ctrl+Y** undo and redo everything, including crops.
+
+Then press **Copy** (**Ctrl+C**) and paste the marked image wherever you need it, for
+example into a coding agent's chat. **Save** (**Ctrl+S**) writes a marked copy next to the
+original, named `…_marked.png`; the original is never modified. If you close the editor
+or move to another image with marks you haven't saved or copied, it asks first; if a new
+capture arrives meanwhile, the marked copy is saved for you.
+
+The editor is also the viewer: **◀ ▶** (or the **Left** / **Right** keys) step through the
+screenshots in the save folder, newest first. Mouse wheel scrolls, **Shift**+wheel scrolls
+sideways, **Ctrl**+wheel zooms; **Ctrl+0** fits the width and **Ctrl+1** is 100%.
+
 ## Settings (⚙)
 
 - **Save screenshots to**: your default folder (default `Pictures\ScrollShot`).
 - **Copy to clipboard after saving**: on by default.
+- **Open the editor after each capture**: on by default. When off, a capture is just
+  saved (and copied).
 - **Scroll per click**: mouse-wheel notches per click (default 5). If an image has
   a gap or a repeated block, lower it.
 - **Start with Windows**: turn auto-start on or off.
@@ -79,17 +108,22 @@ each click scrolls the list by less than its height (lower **Scroll per click** 
 
 | File | What it is |
 |---|---|
-| `scrollshot.py` | The app: window, tray, settings, capture flow |
+| `scrollshot.py` | The app: main window, tray, settings, capture flow |
+| `viewer.py` | The viewer and markup editor window (`python viewer.py some.png` runs it alone) |
+| `markup.py` | Marks, crop, undo/redo and rendering, with no Tk (tested headless) |
+| `ui.py` | Shared colours, fonts, display scale, icons and custom buttons |
 | `stitcher.py` | Finds what scrolled between shots and joins it into one image |
 | `hotkey.py` | System-wide keyboard shortcut (Windows `RegisterHotKey`) |
 | `clipboard.py` | Copies the saved image to the clipboard |
 | `test_stitch.py` | Simulated-screen tests for the stitching |
+| `test_markup.py` | Tests for marks, crop, undo/redo and export |
 | `installer.nsi` | NSIS installer script |
 | `build.sh` | Rebuilds the installer on Linux with Wine (optional) |
 
 **Run from source (Windows):** `pip install -r requirements.txt`, then `python scrollshot.py`.
 
-**Tests:** `pip install numpy`, then `python test_stitch.py`.
+**Tests:** `pip install numpy pillow`, then `python test_stitch.py` and
+`python test_markup.py`.
 
 **Builds and releases:** GitHub Actions (`.github/workflows/build.yml`) runs the tests and
 builds `ScrollShot-Setup.exe` on Windows for every push; the installer is attached to the

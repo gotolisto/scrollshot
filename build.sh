@@ -10,7 +10,7 @@ export WINEDEBUG=-all WINEDLLOVERRIDES="ucrtbase=n,b" WINEPATH='Z:\tmp\winpy\Lib
 rm -rf build dist
 wine /tmp/winpy/python.exe -m PyInstaller --noconfirm --clean --windowed \
   --name ScrollShot --icon icon.ico --add-data "icon.png;." \
-  --hidden-import pystray._win32 \
+  --hidden-import pystray._win32 --hidden-import PIL._tkinter_finder \
   --hidden-import pynput.mouse._win32 --hidden-import pynput.keyboard._win32 \
   scrollshot.py 2>&1 | cat
 mkdir -p Output

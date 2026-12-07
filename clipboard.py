@@ -47,7 +47,7 @@ def _copy_windows(img):
     img.convert("RGB").save(bmp, "BMP")
     dib = bmp.getvalue()[14:]                 # drop BITMAPFILEHEADER -> CF_DIB
     png = io.BytesIO()
-    img.save(png, "PNG")
+    img.save(png, "PNG", compress_level=1)   # fast: clipboard copies are short-lived
 
     for _ in range(20):                       # another app may hold it briefly
         if u32.OpenClipboard(None):
